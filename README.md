@@ -150,7 +150,9 @@ Message contracts live in `common/messages`: `SsmMessage`, `UldMessage`, `FlmMes
 
 Incoming failures retry three times, then are rejected into the appropriate dead-letter queue. Our simulator sets the RabbitMQ message ID; Spring's exhausted-retry warning includes it and the failure. Malformed and rule-breaking messages were verified in the live checks. The exact external SSM/ULD JSON schema still needs confirmation against an authoritative lecturer schema.
 
-Spring Modulith records transactional event publications. Failed publications are resubmitted every 30 seconds, and outstanding publications are republished on restart. Partner messages are stored before publication; retries reuse the stored body, ID and format metadata. Creation is deduplicated by source event and message kind. The current publisher has no broker-confirmation handling, so a successful template call is not proof of broker acceptance or once-only delivery after an outage.
+Spring Modulith records transactional event publications. Failed publications are resubmitted every 30 seconds, and outstanding publications are republished on restart. Partner messages are stored before publication; retries reuse the stored body, ID and format metadata. Creation is deduplicated by source event and message kind. The publisher waits for a correlated broker confirmation and checks mandatory returns before completing the internal event publication. Connection failures, negative acknowledgements, unroutable messages and confirmation timeouts fail the listener so Modulith can retry it. The confirmation timeout is configurable through `airfreight.messaging.confirm-timeout` (default 10 seconds).
+
+This provides retryable delivery until broker acceptance, not end-to-end exactly-once processing. If RabbitMQ accepts a message but its acknowledgement is lost, the retry can deliver the same message again. Partners must deduplicate the stable `messageId` as part of their own processing transaction. The publisher tests cover saved identity/body reuse and broker failure outcomes; a live broker-outage/partner-consumer demonstration remains to be verified.
 
 ## Delay event sourcing and snapshots
 

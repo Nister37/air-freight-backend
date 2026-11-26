@@ -8,6 +8,15 @@ import be.kdg.airfreight.flightoperations.adapter.config.FlightOperationsRabbitT
 import be.kdg.airfreight.partnermessaging.port.in.command.CreateFlightListMessageCommand;
 import be.kdg.airfreight.partnermessaging.port.in.usecase.CreateFlightListMessageUseCase;
 import org.junit.jupiter.api.Test;
+import be.kdg.airfreight.common.events.PartnerMessageCreatedEvent;
+import be.kdg.airfreight.common.messages.MessageKind;
+import org.springframework.amqp.AmqpException;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.modulith.events.FailedEventPublications;
+import org.springframework.modulith.events.ResubmissionOptions;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.junit.jupiter.api.BeforeEach;
+import org.springframework.amqp.rabbit.connection.CorrelationData;
 import org.mockito.ArgumentCaptor;
 import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageProperties;
@@ -47,9 +56,21 @@ class ScheduleFeedIntegrationTest {
     @Autowired private CreateFlightListMessageUseCase flightListMessages;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private JsonMapper mapper;
+    @Autowired private ApplicationEventPublisher events;
+    @Autowired private TransactionTemplate transactions;
+    @Autowired private FailedEventPublications failedPublications;
     @Autowired private JacksonJsonMessageConverter jsonMessageConverter;
     @MockitoBean(name = "rabbitTemplate") private RabbitTemplate rabbit;
     @MockitoBean(name = "mvtRabbitTemplate") private RabbitTemplate telegrams;
+
+    @BeforeEach
+    void brokerAcceptsPublications() {
+        doAnswer(invocation -> {
+            CorrelationData confirmation = invocation.getArgument(3);
+            confirmation.getFuture().complete(new CorrelationData.Confirm(true, null));
+            return null;
+        }).when(rabbit).send(anyString(), anyString(), any(Message.class), any(CorrelationData.class));
+    }
 
     @Test
     void scheduleJsonCreatesFlightsAndSendsOneFlmPerFlightEvenAfterRedelivery() throws Exception {
@@ -68,14 +89,14 @@ class ScheduleFeedIntegrationTest {
         deliver(schedule(UUID.randomUUID(), from, to));
 
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
-            verify(rabbit, times(2)).send(eq("partner-exchange"), eq("flm"), any(Message.class));
+            verify(rabbit, times(2)).send(eq("partner-exchange"), eq("flm"), any(Message.class), any(CorrelationData.class));
             assertEquals(0L, jdbc.queryForObject("select count(*) from events.event_publication", Long.class));
         });
         List<Flight> created = findFlights.findFlights(new FlightSelection(null, null, null, null, null));
         assertEquals(List.of(from, to), created.stream().map(flight -> flight.getId().scheduledDepartureDate()).toList());
         assertEquals(from.plusDays(1).atTime(1, 0), created.getFirst().getScheduledArrival());
         ArgumentCaptor<Message> sent = ArgumentCaptor.forClass(Message.class);
-        verify(rabbit, times(2)).send(eq("partner-exchange"), eq("flm"), sent.capture());
+        verify(rabbit, times(2)).send(eq("partner-exchange"), eq("flm"), sent.capture(), any(CorrelationData.class));
         Set<LocalDate> announcedDates = new HashSet<>();
         for (Message wire : sent.getAllValues()) {
             var envelope = mapper.readTree(wire.getBody());
@@ -114,7 +135,7 @@ class ScheduleFeedIntegrationTest {
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM partnermessaging.pm_message WHERE kind = 'FLM'", Integer.class));
         assertEquals(new String(firstWire.getBody(), java.nio.charset.StandardCharsets.UTF_8),
                 jdbc.queryForObject("SELECT body FROM partnermessaging.pm_message WHERE message_id = ?", String.class, firstMessageId));
-        verify(rabbit, times(2)).send(eq("partner-exchange"), eq("flm"), any(Message.class));
+        verify(rabbit, times(2)).send(eq("partner-exchange"), eq("flm"), any(Message.class), any(CorrelationData.class));
     }
 
     @Test
@@ -133,6 +154,32 @@ class ScheduleFeedIntegrationTest {
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM flightoperations.fo_flight WHERE flight_number = 'HJ610'", Integer.class));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM flightoperations.fo_feed_receipt WHERE message_id = ?",
                 Integer.class, messageId));
+    }
+
+    @Test
+    void brokerFailureKeepsPublicationUntilAConfirmedRetry() {
+        var event = new PartnerMessageCreatedEvent(UUID.randomUUID(), LocalDateTime.now(ZoneOffset.UTC),
+                1, MessageKind.FLM, "{\"savedBody\":true}");
+        doThrow(new AmqpException("simulated broker outage")).when(rabbit)
+                .send(anyString(), anyString(), any(Message.class), any(CorrelationData.class));
+        transactions.executeWithoutResult(status -> events.publishEvent(event));
+        String pendingSql = "select count(*) from events.event_publication where serialized_event like ?";
+        String identity = "%" + event.eventUUID() + "%";
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+            verify(rabbit, atLeastOnce()).send(anyString(), anyString(), any(Message.class), any(CorrelationData.class));
+            assertEquals(1, jdbc.queryForObject(pendingSql + " and status = 'FAILED'", Integer.class, identity));
+        });
+
+        brokerAcceptsPublications();
+        failedPublications.resubmit(ResubmissionOptions.defaults().withMinAge(Duration.ZERO));
+        await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
+                assertEquals(0, jdbc.queryForObject(pendingSql, Integer.class, identity)));
+        ArgumentCaptor<Message> attempts = ArgumentCaptor.forClass(Message.class);
+        verify(rabbit, atLeast(2)).send(eq("partner-exchange"), eq("flm"), attempts.capture(), any(CorrelationData.class));
+        for (Message attempt : attempts.getAllValues()) {
+            assertEquals(event.eventUUID().toString(), attempt.getMessageProperties().getMessageId());
+            assertEquals(event.body(), new String(attempt.getBody(), java.nio.charset.StandardCharsets.UTF_8));
+        }
     }
 
     private Message schedule(UUID id, LocalDate from, LocalDate to) {
